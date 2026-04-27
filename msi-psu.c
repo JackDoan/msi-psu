@@ -39,6 +39,18 @@
  *	- the PSU expects a "handshake" init command before all other commands will work
  *	- send the handshake by sending 0x51 to the address 0xfa (packet will be [0xfa 0x51])
  *	- the driver supports debugfs for values not fitting into the hwmon class
+ *
+ * Per-model differences observed:
+ *	- The MEG Ai1300P / Ai1000P expose a multi-rail 12V system. Their PSU_REG_READ_EVERYTHING
+ *	  (0xE0) reply payload is 40 bytes and starts with six 12V volt/amp pairs (one per rail
+ *	  plus a combined slot). They also return zeros for the serial register (PSU_REG_SERIAL).
+ *	- The MEG Ai1600(T) has a single combined 12V rail. Its PSU_REG_READ_EVERYTHING reply
+ *	  payload is 20 bytes (just the one combined 12V pair, then 5V, 3.3V, watts, efficiency,
+ *	  temperature, fan RPM). Per-rail registers (PSU_REG_VOUT_12V_EACH_RAIL,
+ *	  PSU_REG_IOUT_12V_EACH_RAIL) and the multi-rail mode register (PSU_REG_MULTIRAIL) NAK on
+ *	  this model. The serial register returns a printable ASCII string on this firmware.
+ *	- The driver picks a per-variant decoder for the bulk read at probe time and otherwise
+ *	  shares all code paths.
  */
 
 #define DRIVER_NAME "msi-psu"
@@ -54,7 +66,7 @@
 #define PSU_REG_VEND_STR	0x10
 #define PSU_REG_PROD_STR	0x11
 #define PSU_REG_REVISION	0x12
-#define PSU_REG_SERIAL	0x13 /* accepted, but returns all zeros */
+#define PSU_REG_SERIAL	0x13 /* ASCII serial on Ai1600 firmware; returns zeros on Ai1000P/Ai1300P */
 
 #define PSU_REG_IN_VOLTS	0x20
 #define PSU_REG_VOUT_12V_EACH_RAIL	0x22
@@ -96,13 +108,38 @@
 #define FAN_SPEED_MAX	100
 #define FAN_SPEED_MIN	0
 
+enum msipsu_variant {
+	MSIPSU_AI1300P,
+	MSIPSU_AI1000P,
+	MSIPSU_AI1600,
+};
+
 struct volt_amp_pair {
 	u16 volts;
 	u16 amps;
 } __packed;
 
+/*
+ * Ai1000P / Ai1300P bulk-read (PSU_REG_READ_EVERYTHING) payload, 40 bytes.
+ * v12[0..4] are per-rail 12V values; v12[COMBINED_12V] is the combined-rail summary.
+ */
 struct msipsu_all {
 	struct volt_amp_pair v12[6];
+	struct volt_amp_pair v5;
+	struct volt_amp_pair v3;
+	u16 watts;
+	u16 eff;
+	u16 temp;
+	u16 fan_speed;
+} __packed;
+
+/*
+ * Ai1600 bulk-read (PSU_REG_READ_EVERYTHING) payload, 20 bytes.
+ * Single combined 12V rail (no per-rail enumeration on this model).
+ * Field order verified against per-register reads (0x24..0x40) in 75 captured samples.
+ */
+struct msipsu_all_ai1600 {
+	struct volt_amp_pair v12;
 	struct volt_amp_pair v5;
 	struct volt_amp_pair v3;
 	u16 watts;
@@ -118,10 +155,13 @@ struct msipsu_data {
 	struct completion wait_completion;
 	struct mutex lock; /* for locking access to cmd_buffer */
 	u8 *cmd_buffer;
+	enum msipsu_variant variant;
 	char vendor[REPLY_SIZE];
 	char product[REPLY_SIZE];
+	char serial[REPLY_SIZE];
 	struct debugfs_blob_wrapper vendor_blob;
 	struct debugfs_blob_wrapper product_blob;
+	struct debugfs_blob_wrapper serial_blob;
 	struct msipsu_all data;
 	ktime_t last_read_all;
 };
@@ -225,6 +265,7 @@ static int msipsu_fw_init(struct msipsu_data *priv)
 	 */
 	const u8 init[] = {PSU_INIT, 0x51};
 	const u8 read_vendor[] = {PSU_READ, PSU_REG_VEND_STR};
+	const u8 read_serial[] = {PSU_READ, PSU_REG_SERIAL};
 	int ret;
 
 	ret = msipsu_usb_cmd(priv, init, sizeof(init), priv->product);
@@ -237,7 +278,19 @@ static int msipsu_fw_init(struct msipsu_data *priv)
 	priv->product_blob.data = priv->product;
 	priv->vendor_blob.size = strnlen(priv->vendor, sizeof(priv->vendor));
 	priv->product_blob.size = strnlen(priv->product, sizeof(priv->product));
-	return ret;
+
+	/*
+	 * Serial register is accepted by all known firmware revisions but only returns useful
+	 * data on the Ai1600. Older firmware returns zero-filled payloads. Don't fail probe if
+	 * the read errors and don't expose the blob unless the payload looks like printable ASCII.
+	 */
+	if (msipsu_usb_cmd(priv, read_serial, sizeof(read_serial), priv->serial) == 0 &&
+	    priv->serial[0] >= 0x20 && priv->serial[0] < 0x7f) {
+		priv->serial_blob.data = priv->serial;
+		priv->serial_blob.size = strnlen(priv->serial, sizeof(priv->serial));
+	}
+
+	return 0;
 }
 
 static int msipsu_save_settings(struct msipsu_data *priv)
@@ -278,12 +331,39 @@ static int msipsu_get_all_values(struct msipsu_data *priv)
 	const u8 read_cmd[] = {PSU_READ, PSU_REG_READ_EVERYTHING};
 	ktime_t t = ktime_get();
 	s64 delta = ktime_ms_delta(t, priv->last_read_all);
+	u8 buf[REPLY_SIZE];
+	int ret;
 
 	if (delta < SAMPLE_INTERVAL_MS)
 		return 0;
 
 	priv->last_read_all = t;
-	return msipsu_usb_cmd_locked(priv, read_cmd, sizeof(read_cmd), &priv->data);
+	ret = msipsu_usb_cmd_locked(priv, read_cmd, sizeof(read_cmd), buf);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * Zero priv->data so per-rail v12 slots that aren't populated by the Ai1600 layout
+	 * never read as stale data. The hwmon read paths only access v12[COMBINED_12V],
+	 * but defending against future changes is essentially free here.
+	 */
+	memset(&priv->data, 0, sizeof(priv->data));
+
+	if (priv->variant == MSIPSU_AI1600) {
+		const struct msipsu_all_ai1600 *small = (const struct msipsu_all_ai1600 *)buf;
+
+		priv->data.v12[COMBINED_12V] = small->v12;
+		priv->data.v5 = small->v5;
+		priv->data.v3 = small->v3;
+		priv->data.watts = small->watts;
+		priv->data.eff = small->eff;
+		priv->data.temp = small->temp;
+		priv->data.fan_speed = small->fan_speed;
+	} else {
+		memcpy(&priv->data, buf, sizeof(priv->data));
+	}
+
+	return 0;
 }
 
 static int msipsu_get_value(struct msipsu_data *priv, u8 cmd, long *val)
@@ -669,6 +749,8 @@ static void msipsu_debugfs_init(struct msipsu_data *priv)
 	debugfs_create_file("uptime_total", 0444, priv->debugfs, priv, &uptime_total_fops);
 	debugfs_create_blob("vendor", 0444, priv->debugfs, &priv->vendor_blob);
 	debugfs_create_blob("product", 0444, priv->debugfs, &priv->product_blob);
+	if (priv->serial_blob.size > 0)
+		debugfs_create_blob("serial", 0444, priv->debugfs, &priv->serial_blob);
 	debugfs_create_file("revision", 0444, priv->debugfs, priv, &revision_fops);
 	debugfs_create_file("efficiency", 0444, priv->debugfs, priv, &efficiency_fops);
 	debugfs_create_file("multi_rail_enabled", 0644, priv->debugfs, priv, &multi_rail_fops);
@@ -711,6 +793,19 @@ static int msipsu_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	hid_set_drvdata(hdev, priv);
 	mutex_init(&priv->lock);
 	init_completion(&priv->wait_completion);
+
+	switch (id->product) {
+	case 0xc9eb:
+		priv->variant = MSIPSU_AI1600;
+		break;
+	case 0xe749:
+		priv->variant = MSIPSU_AI1000P;
+		break;
+	case 0x56d4:
+	default:
+		priv->variant = MSIPSU_AI1300P;
+		break;
+	}
 
 	hid_device_io_start(hdev);
 
@@ -775,6 +870,7 @@ static int msipsu_resume(struct hid_device *hdev)
 static const struct hid_device_id msipsu_idtable[] = {
 	{ HID_USB_DEVICE(0xdb0, 0x56d4) }, /* MEG Ai1300P */
 	{ HID_USB_DEVICE(0xdb0, 0xe749) }, /* MEG Ai1000P */
+	{ HID_USB_DEVICE(0xdb0, 0xc9eb) }, /* MEG Ai1600 / Ai1600T */
 	{ },
 };
 MODULE_DEVICE_TABLE(hid, msipsu_idtable);
