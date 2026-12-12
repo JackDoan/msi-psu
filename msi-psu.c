@@ -39,6 +39,19 @@
  *	- the PSU expects a "handshake" init command before all other commands will work
  *	- send the handshake by sending 0x51 to the address 0xfa (packet will be [0xfa 0x51])
  *	- the driver supports debugfs for values not fitting into the hwmon class
+ *
+ * Per-model differences observed:
+ *	- The MEG Ai1300P / Ai1000P expose a multi-rail 12V system. Their PSU_REG_READ_EVERYTHING
+ *	  (0xE0) reply payload is 40 bytes and starts with six 12V volt/amp pairs (one per rail
+ *	  plus a combined slot). They also return zeros for the serial register (PSU_REG_SERIAL).
+ *	- The MPG Ai1300TS (USB id 0db0:aa6f) has a single combined 12V rail and a different
+ *	  0xE0 payload (38 bytes): rail currents only (no voltages), then six per-pin currents
+ *	  for each of the two 12V-2x6 connectors (GPU Safeguard+), then watts, efficiency,
+ *	  temperature and fan. Its per-rail registers (0x22/0x23) and the AC input register
+ *	  (0x20) NAK, the individual VOUT registers (0x24/0x26/0x28) do answer, and the serial
+ *	  register returns a length-prefixed ASCII string instead of zeros.
+ *	- The driver picks a per-variant decoder for the bulk read at probe time and otherwise
+ *	  shares all code paths.
  */
 
 #define DRIVER_NAME "msi-psu"
@@ -54,7 +67,7 @@
 #define PSU_REG_VEND_STR	0x10
 #define PSU_REG_PROD_STR	0x11
 #define PSU_REG_REVISION	0x12
-#define PSU_REG_SERIAL	0x13 /* accepted, but returns all zeros */
+#define PSU_REG_SERIAL	0x13 /* length-prefixed ASCII on Ai1300TS; zeros on Ai1000P/Ai1300P */
 
 #define PSU_REG_IN_VOLTS	0x20
 #define PSU_REG_VOUT_12V_EACH_RAIL	0x22
@@ -96,11 +109,24 @@
 #define FAN_SPEED_MAX	100
 #define FAN_SPEED_MIN	0
 
+enum msipsu_variant {
+	MSIPSU_AI1300P,
+	MSIPSU_AI1000P,
+	MSIPSU_AI1300TS,
+};
+
+#define MSIPSU_AI1300TS_PID	0xaa6f
+#define MSIPSU_PIN_COUNT	12 /* six pins per 12V-2x6 connector, two connectors */
+
 struct volt_amp_pair {
 	u16 volts;
 	u16 amps;
 } __packed;
 
+/*
+ * Ai1000P / Ai1300P bulk-read (PSU_REG_READ_EVERYTHING) payload, 40 bytes.
+ * v12[0..4] are per-rail 12V values; v12[COMBINED_12V] is the combined-rail summary.
+ */
 struct msipsu_all {
 	struct volt_amp_pair v12[6];
 	struct volt_amp_pair v5;
@@ -111,6 +137,26 @@ struct msipsu_all {
 	u16 fan_speed;
 } __packed;
 
+/*
+ * MPG Ai1300TS bulk-read payload, 38 bytes.
+ * Rail currents only (no voltages; those come from the individual VOUT
+ * registers), then the GPU Safeguard+ per-pin currents for the two 12V-2x6
+ * connectors, then the scalar block shared with the other models.
+ * Field order verified against the individual register reads (0x24..0x42)
+ * on a live device.
+ */
+struct msipsu_all_ai1300ts {
+	u16 i12;
+	u16 i5;
+	u16 i3;
+	u16 conn1[6];
+	u16 conn2[6];
+	u16 watts;
+	u16 eff;
+	u16 temp; /* raw degrees C on this firmware; LINEAR11 decode is identity below 2048 */
+	u16 fan_speed;
+} __packed;
+
 struct msipsu_data {
 	struct hid_device *hdev;
 	struct device *hwmon_dev;
@@ -118,10 +164,14 @@ struct msipsu_data {
 	struct completion wait_completion;
 	struct mutex lock; /* for locking access to cmd_buffer */
 	u8 *cmd_buffer;
+	enum msipsu_variant variant;
 	char vendor[REPLY_SIZE];
 	char product[REPLY_SIZE];
+	char serial[REPLY_SIZE];
+	u16 pin_curr[MSIPSU_PIN_COUNT]; /* Ai1300TS GPU Safeguard+ per-pin currents */
 	struct debugfs_blob_wrapper vendor_blob;
 	struct debugfs_blob_wrapper product_blob;
+	struct debugfs_blob_wrapper serial_blob;
 	struct msipsu_all data;
 	ktime_t last_read_all;
 };
@@ -225,6 +275,7 @@ static int msipsu_fw_init(struct msipsu_data *priv)
 	 */
 	const u8 init[] = {PSU_INIT, 0x51};
 	const u8 read_vendor[] = {PSU_READ, PSU_REG_VEND_STR};
+	const u8 read_serial[] = {PSU_READ, PSU_REG_SERIAL};
 	int ret;
 
 	ret = msipsu_usb_cmd(priv, init, sizeof(init), priv->product);
@@ -237,7 +288,23 @@ static int msipsu_fw_init(struct msipsu_data *priv)
 	priv->product_blob.data = priv->product;
 	priv->vendor_blob.size = strnlen(priv->vendor, sizeof(priv->vendor));
 	priv->product_blob.size = strnlen(priv->product, sizeof(priv->product));
-	return ret;
+
+	/*
+	 * The serial register returns zeros on the Ai1000P / Ai1300P firmwares and a
+	 * length-prefixed ASCII string on the MPG Ai1300TS. Strip the length byte and
+	 * expose the blob only when the payload looks like printable ASCII; don't fail
+	 * probe when the register is missing or returns zeros.
+	 */
+	if (msipsu_usb_cmd(priv, read_serial, sizeof(read_serial), priv->serial) == 0) {
+		if (priv->serial[0] < 0x20 && priv->serial[1] >= 0x20 && priv->serial[1] < 0x7f)
+			memmove(priv->serial, priv->serial + 1, REPLY_SIZE - 1);
+		if (priv->serial[0] >= 0x20 && priv->serial[0] < 0x7f) {
+			priv->serial_blob.data = priv->serial;
+			priv->serial_blob.size = strnlen(priv->serial, sizeof(priv->serial));
+		}
+	}
+
+	return 0;
 }
 
 static int msipsu_save_settings(struct msipsu_data *priv)
@@ -278,12 +345,62 @@ static int msipsu_get_all_values(struct msipsu_data *priv)
 	const u8 read_cmd[] = {PSU_READ, PSU_REG_READ_EVERYTHING};
 	ktime_t t = ktime_get();
 	s64 delta = ktime_ms_delta(t, priv->last_read_all);
+	u8 buf[REPLY_SIZE];
+	int ret;
 
 	if (delta < SAMPLE_INTERVAL_MS)
 		return 0;
 
 	priv->last_read_all = t;
-	return msipsu_usb_cmd_locked(priv, read_cmd, sizeof(read_cmd), &priv->data);
+	ret = msipsu_usb_cmd_locked(priv, read_cmd, sizeof(read_cmd), buf);
+	if (ret < 0)
+		return ret;
+
+	if (priv->variant == MSIPSU_AI1300TS) {
+		/*
+		 * The Ai1300TS bulk payload carries rail currents only (no voltages) plus the
+		 * GPU Safeguard+ per-pin currents. The voltages come from the individual VOUT
+		 * registers, which this firmware answers (0x20 and 0x22/0x23 NAK on it).
+		 * Zero the structs first so unset slots never read as stale data.
+		 */
+		static const u8 vout_regs[3] = {PSU_REG_VOUT_12V, PSU_REG_VOUT_5V, PSU_REG_VOUT_3V};
+		struct volt_amp_pair *vdst[3];
+		const struct msipsu_all_ai1300ts *ts = (const struct msipsu_all_ai1300ts *)buf;
+		int i;
+
+		memset(&priv->data, 0, sizeof(priv->data));
+		memset(priv->pin_curr, 0, sizeof(priv->pin_curr));
+
+		priv->data.v12[COMBINED_12V].amps = ts->i12;
+		priv->data.v5.amps = ts->i5;
+		priv->data.v3.amps = ts->i3;
+		priv->data.watts = ts->watts;
+		priv->data.eff = ts->eff;
+		priv->data.temp = ts->temp;
+		priv->data.fan_speed = ts->fan_speed;
+
+		for (i = 0; i < 6; i++) {
+			priv->pin_curr[i] = ts->conn1[i];
+			priv->pin_curr[6 + i] = ts->conn2[i];
+		}
+
+		vdst[0] = &priv->data.v12[COMBINED_12V];
+		vdst[1] = &priv->data.v5;
+		vdst[2] = &priv->data.v3;
+		for (i = 0; i < 3; i++) {
+			const u8 vcmd[] = {PSU_READ, vout_regs[i]};
+			u8 vbuf[REPLY_SIZE];
+
+			ret = msipsu_usb_cmd_locked(priv, vcmd, sizeof(vcmd), vbuf);
+			if (ret < 0)
+				return ret;
+			vdst[i]->volts = (u16)(vbuf[0] | (vbuf[1] << 8));
+		}
+	} else {
+		memcpy(&priv->data, buf, sizeof(priv->data));
+	}
+
+	return 0;
 }
 
 static int msipsu_get_value(struct msipsu_data *priv, u8 cmd, long *val)
@@ -439,7 +556,12 @@ static int msipsu_hwmon_ops_read(struct device *dev, enum hwmon_sensor_types typ
 			*val = msipsu_lin11_to_int(priv->data.v3.amps, 1000, true);
 			break;
 		default:
-			return -EOPNOTSUPP;
+			/* GPU Safeguard+ per-pin currents, channels 3..14 (Ai1300TS only) */
+			if (priv->variant == MSIPSU_AI1300TS &&
+			    channel >= 3 && channel < 3 + MSIPSU_PIN_COUNT)
+				*val = msipsu_lin11_to_int(priv->pin_curr[channel - 3], 1000, true);
+			else
+				return -EOPNOTSUPP;
 		}
 	} else {
 		return -EOPNOTSUPP;
@@ -454,6 +576,7 @@ static int msipsu_hwmon_ops_read(struct device *dev, enum hwmon_sensor_types typ
 static int msipsu_hwmon_ops_read_string(struct device *dev, enum hwmon_sensor_types type, u32 attr,
 					int channel, const char **str)
 {
+	struct msipsu_data *priv = dev_get_drvdata(dev);
 	static const char *const label_volts[] = {
 		"v_in",
 		"v_out +12v",
@@ -465,6 +588,25 @@ static int msipsu_hwmon_ops_read_string(struct device *dev, enum hwmon_sensor_ty
 		"curr +12v",
 		"curr +5v",
 		"curr +3.3v"
+	};
+
+	/* GPU Safeguard+: six pins per 12V-2x6 connector, two connectors */
+	static const char *const label_amps_ai1300ts[] = {
+		"curr +12v",
+		"curr +5v",
+		"curr +3.3v",
+		"curr conn1 pin1",
+		"curr conn1 pin2",
+		"curr conn1 pin3",
+		"curr conn1 pin4",
+		"curr conn1 pin5",
+		"curr conn1 pin6",
+		"curr conn2 pin1",
+		"curr conn2 pin2",
+		"curr conn2 pin3",
+		"curr conn2 pin4",
+		"curr conn2 pin5",
+		"curr conn2 pin6"
 	};
 
 	if (type == hwmon_temp && attr == hwmon_temp_label) {
@@ -479,9 +621,16 @@ static int msipsu_hwmon_ops_read_string(struct device *dev, enum hwmon_sensor_ty
 	} else if (type == hwmon_in && attr == hwmon_in_label && channel < 4) {
 		*str = label_volts[channel];
 		return 0;
-	} else if (type == hwmon_curr && attr == hwmon_curr_label && channel < 3) {
-		*str = label_amps[channel];
-		return 0;
+	} else if (type == hwmon_curr && attr == hwmon_curr_label) {
+		if (priv->variant == MSIPSU_AI1300TS) {
+			if (channel < 3 + MSIPSU_PIN_COUNT) {
+				*str = label_amps_ai1300ts[channel];
+				return 0;
+			}
+		} else if (channel < 3) {
+			*str = label_amps[channel];
+			return 0;
+		}
 	}
 
 	return -EOPNOTSUPP;
@@ -542,9 +691,50 @@ static const struct hwmon_channel_info *msipsu_info[] = {
 	NULL
 };
 
+/* Ai1300TS: three rail currents plus twelve GPU Safeguard+ per-pin currents */
+static const struct hwmon_channel_info *msipsu_info_ai1300ts[] = {
+	HWMON_CHANNEL_INFO(chip,
+			   HWMON_C_REGISTER_TZ),
+	HWMON_CHANNEL_INFO(temp,
+			   HWMON_T_INPUT | HWMON_T_LABEL),
+	HWMON_CHANNEL_INFO(fan,
+			   HWMON_F_INPUT | HWMON_F_LABEL),
+	HWMON_CHANNEL_INFO(pwm,
+			   HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
+	HWMON_CHANNEL_INFO(power,
+			   HWMON_P_INPUT | HWMON_P_LABEL),
+	HWMON_CHANNEL_INFO(in,
+			   HWMON_I_INPUT | HWMON_I_LABEL,
+			   HWMON_I_INPUT | HWMON_I_LABEL,
+			   HWMON_I_INPUT | HWMON_I_LABEL,
+			   HWMON_I_INPUT | HWMON_I_LABEL),
+	HWMON_CHANNEL_INFO(curr,
+			   HWMON_C_INPUT | HWMON_C_LABEL,
+			   HWMON_C_INPUT | HWMON_C_LABEL,
+			   HWMON_C_INPUT | HWMON_C_LABEL,
+			   HWMON_C_INPUT | HWMON_C_LABEL,
+			   HWMON_C_INPUT | HWMON_C_LABEL,
+			   HWMON_C_INPUT | HWMON_C_LABEL,
+			   HWMON_C_INPUT | HWMON_C_LABEL,
+			   HWMON_C_INPUT | HWMON_C_LABEL,
+			   HWMON_C_INPUT | HWMON_C_LABEL,
+			   HWMON_C_INPUT | HWMON_C_LABEL,
+			   HWMON_C_INPUT | HWMON_C_LABEL,
+			   HWMON_C_INPUT | HWMON_C_LABEL,
+			   HWMON_C_INPUT | HWMON_C_LABEL,
+			   HWMON_C_INPUT | HWMON_C_LABEL,
+			   HWMON_C_INPUT | HWMON_C_LABEL),
+	NULL
+};
+
 static const struct hwmon_chip_info msipsu_chip_info = {
 	.ops	= &msipsu_hwmon_ops,
 	.info	= msipsu_info,
+};
+
+static const struct hwmon_chip_info msipsu_chip_info_ai1300ts = {
+	.ops	= &msipsu_hwmon_ops,
+	.info	= msipsu_info_ai1300ts,
 };
 
 #ifdef CONFIG_DEBUG_FS
@@ -568,7 +758,7 @@ static void print_uptime(struct seq_file *seqf, u8 cmd)
 	}
 
 	seq_printf(seqf, "%02ld:%02ld:%02ld\n", val % SECONDS_PER_DAY / SECONDS_PER_HOUR,
-		   val % SECONDS_PER_HOUR / 60, val % 60);
+		   val % SECONDS_PER_DAY / SECONDS_PER_HOUR, val % 60);
 }
 
 static int uptime_show(struct seq_file *seqf, void *unused)
@@ -669,6 +859,8 @@ static void msipsu_debugfs_init(struct msipsu_data *priv)
 	debugfs_create_file("uptime_total", 0444, priv->debugfs, priv, &uptime_total_fops);
 	debugfs_create_blob("vendor", 0444, priv->debugfs, &priv->vendor_blob);
 	debugfs_create_blob("product", 0444, priv->debugfs, &priv->product_blob);
+	if (priv->serial_blob.size > 0)
+		debugfs_create_blob("serial", 0444, priv->debugfs, &priv->serial_blob);
 	debugfs_create_file("revision", 0444, priv->debugfs, priv, &revision_fops);
 	debugfs_create_file("efficiency", 0444, priv->debugfs, priv, &efficiency_fops);
 	debugfs_create_file("multi_rail_enabled", 0644, priv->debugfs, priv, &multi_rail_fops);
@@ -685,6 +877,7 @@ static void msipsu_debugfs_init(struct msipsu_data *priv)
 static int msipsu_probe(struct hid_device *hdev, const struct hid_device_id *id)
 {
 	struct msipsu_data *priv;
+	const struct hwmon_chip_info *chip_info;
 	int ret;
 
 	priv = devm_kzalloc(&hdev->dev, sizeof(struct msipsu_data), GFP_KERNEL);
@@ -712,6 +905,14 @@ static int msipsu_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	mutex_init(&priv->lock);
 	init_completion(&priv->wait_completion);
 
+	switch (id->product) {
+	case MSIPSU_AI1300TS_PID:
+		priv->variant = MSIPSU_AI1300TS;
+		break;
+	default:
+		break;
+	}
+
 	hid_device_io_start(hdev);
 
 	ret = msipsu_fw_init(priv);
@@ -720,8 +921,11 @@ static int msipsu_probe(struct hid_device *hdev, const struct hid_device_id *id)
 		goto fail_and_close;
 	}
 
+	chip_info = (priv->variant == MSIPSU_AI1300TS) ? &msipsu_chip_info_ai1300ts
+						       : &msipsu_chip_info;
+
 	priv->hwmon_dev = hwmon_device_register_with_info(&hdev->dev, "msipsu", priv,
-							  &msipsu_chip_info, NULL);
+							  chip_info, NULL);
 
 	if (IS_ERR(priv->hwmon_dev)) {
 		ret = PTR_ERR(priv->hwmon_dev);
@@ -775,6 +979,7 @@ static int msipsu_resume(struct hid_device *hdev)
 static const struct hid_device_id msipsu_idtable[] = {
 	{ HID_USB_DEVICE(0xdb0, 0x56d4) }, /* MEG Ai1300P */
 	{ HID_USB_DEVICE(0xdb0, 0xe749) }, /* MEG Ai1000P */
+	{ HID_USB_DEVICE(0xdb0, 0xaa6f) }, /* MPG Ai1300TS */
 	{ },
 };
 MODULE_DEVICE_TABLE(hid, msipsu_idtable);

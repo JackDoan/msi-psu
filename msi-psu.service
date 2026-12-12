@@ -1,0 +1,12 @@
+[Unit]
+Description=MSI PSU HID kernel module (msi-psu)
+Documentation=file:///home/n0taz/msi-psu/README.rst
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/modprobe msi-psu
+ExecStop=/sbin/rmmod -s msi-psu
+
+[Install]
+WantedBy=multi-user.target
